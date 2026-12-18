@@ -1,17 +1,18 @@
 // Server di anteprima locale, senza dipendenze: serve il frontend statico (src/)
-// e la stessa API delle Azure Functions con storage in memoria (effimero).
+// e la stessa API delle Azure Functions. Storage in memoria (effimero) oppure Table Storage/Azurite
+// se è impostata TABLES_CONNECTION_STRING (es. "UseDevelopmentStorage=true").
 // Uso: node preview/server.mjs  [PORT=5178] [HOST=127.0.0.1]
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { handle } from '../api/src/lib/core.js';
-import { createMemoryStore } from '../api/src/lib/store.js';
+import { getStore } from '../api/src/lib/store.js';
 
 const root = resolve(fileURLToPath(new URL('../src/', import.meta.url)));
 const port = Number(process.env.PORT || 5178);
 const host = process.env.HOST || '127.0.0.1';
-const store = createMemoryStore();
+const store = await getStore();
 
 const types = {
   '.html': 'text/html; charset=utf-8',
@@ -65,5 +66,6 @@ const server = createServer(async (req, res) => {
 });
 
 server.listen(port, host, () => {
-  console.log(`Anteprima sushi-order su http://${host}:${port} (dati in memoria, si azzerano al riavvio)`);
+  const kind = store.kind === 'table' ? 'Table Storage' : 'in memoria, si azzera al riavvio';
+  console.log(`Anteprima sushi-order su http://${host}:${port} (storage: ${kind})`);
 });
