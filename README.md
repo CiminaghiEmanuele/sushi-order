@@ -2,21 +2,35 @@
 
 App per ordinare sushi al ristorante in compagnia: ognuno compila il proprio “foglietto” dal telefono
 (codice piatto + quantità), lo invia, e il tavolo vede un unico foglietto con i codici già sommati,
-quante persone sono connesse e quante hanno finito. “Aggiungi piatti” apre un nuovo giro che parte vuoto;
-i giri precedenti restano consultabili nello storico del tavolo.
+quante persone sono connesse e quante hanno finito. Ogni foglietto è un ordine numerato (**Ordine 1, 2, 3…**):
+“Nuovo ordine” apre l’ordine successivo, che parte vuoto; gli ordini precedenti restano consultabili nello storico.
 
 ## Come funziona
 
-- **Nessun login.** Chi apre il tavolo diventa il *capotavola* (👑): riceve un token segreto salvato solo
-  nel suo browser ed è l’unico che può avviare un nuovo giro.
+- **Nessun login.** Chi apre il tavolo diventa il *capotavola* (👑) e sceglie una **password admin**.
+  Gli altri entrano dal link, compilano e inviano senza password.
+- **Password admin** (verificata dall’API, non solo nascosta nella UI): salvata sul server solo come hash
+  scrypt con sale casuale; nel browser resta in `sessionStorage` della scheda che l’ha usata. Dopo 8 tentativi
+  sbagliati l’area admin del tavolo si blocca per 5 minuti. Serve per:
+  - correggere la quantità o togliere un piatto inviato da qualcuno nell’ordine in corso;
+  - togliere una persona dal tavolo (il suo invio nell’ordine in corso viene cancellato);
+  - chiudere l’ordine in corso e iniziare il **nuovo ordine** (Ordine N+1);
+  - **chiudere il tavolo** (nessuno può più inviare o modificare; il foglietto resta consultabile).
 - **Link d’invito non enumerabile** (`/#/t/<id casuale a 128 bit>`), nessun elenco pubblico dei tavoli.
   L’id sta nel fragment `#`, quindi non finisce nei log HTTP.
 - **Bozza personale**: finché non premi *Invia*, i tuoi piatti restano nel tuo browser (localStorage).
   Dopo l’invio puoi *Modificare* (l’invio viene ritirato e torna in bozza).
-- **Foglietto del tavolo**: somma gli stessi codici, indica chi li ha ordinati, conta separatamente
-  *presenti* (polling negli ultimi 20 s) e *inviati*. Aggiornamento ogni 2,5 s via polling.
-- **Giri isolati**: un invio pensato per un giro chiuso viene rifiutato; nessun piatto passa fra giri o tavoli.
+- **Foglietto del tavolo** (= ordine in corso): somma gli stessi codici, indica chi li ha ordinati, conta separatamente
+  *presenti* (polling negli ultimi 20 s) e *inviati*; quando hanno inviato tutti mostra “Ordine N completo”.
+  Aggiornamento ogni 2,5 s via polling.
+- **Ordini isolati**: un invio pensato per un ordine chiuso viene rifiutato; nessun piatto passa fra ordini o tavoli.
 - I tavoli scadono dopo 48 ore.
+
+### API admin
+
+`POST /api/tables/{id}/admin/{azione}` con `{"password": "..."}` nel body; azioni: `verify`, `rounds`
+(nuovo ordine), `line` (`round`, `participant`, `code`, `qty`; `qty: 0` rimuove), `remove-participant`
+(`participant`), `close`. Password sbagliata → `403`, troppi tentativi → `429`.
 
 ## Struttura
 
@@ -24,10 +38,10 @@ i giri precedenti restano consultabili nello storico del tavolo.
 |---|---|
 | `src/` | Frontend statico (HTML/CSS/JS, nessuna build) + `staticwebapp.config.json` |
 | `api/` | Azure Functions (Node, modello v4): un’unica funzione HTTP `tables/{*rest}` |
-| `api/src/lib/core.js` | Logica di dominio condivisa (validazione, giri, aggregazione, vista pubblica) |
+| `api/src/lib/core.js` | Logica di dominio condivisa (validazione, ordini, aggregazione, password admin, vista pubblica) |
 | `api/src/lib/store.js` | Storage: **in memoria** (default) o **Azure Table Storage** se configurato |
 | `preview/server.mjs` | Server locale senza dipendenze: serve `src/` e la stessa API con storage in memoria |
-| `tests/` | Test `node:test` della logica (due client, isolamento, nuovo giro, permessi) |
+| `tests/` | Test `node:test` della logica (due client, isolamento, nuovo ordine, password admin) |
 
 ## Anteprima locale
 

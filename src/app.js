@@ -43,6 +43,10 @@ const loadLocal = (id) => {
   try { return JSON.parse(localStorage.getItem(storeKey(id))) ?? {}; } catch { return {}; }
 };
 const saveLocal = (id, data) => localStorage.setItem(storeKey(id), JSON.stringify(data));
+// password admin: solo in sessionStorage (scheda corrente), mai in localStorage
+const adminKey = (id) => `sushi:admin:${id}`;
+const loadAdmin = (id) => sessionStorage.getItem(adminKey(id)) || '';
+const saveAdmin = (id, pwd) => (pwd ? sessionStorage.setItem(adminKey(id), pwd) : sessionStorage.removeItem(adminKey(id)));
 
 async function api(method, path, { body, local } = {}) {
   const headers = { 'Content-Type': 'application/json' };
@@ -88,6 +92,7 @@ window.addEventListener('hashchange', route);
 // ---------- home ----------
 function homeScreen() {
   const nameInput = h('input', { id: 'host-name', autocomplete: 'nickname', maxlength: 24, placeholder: 'Es. Alice', required: true, value: localStorage.getItem('sushi:lastName') ?? '' });
+  const pwdInput = h('input', { id: 'admin-pwd', type: 'password', autocomplete: 'new-password', autocapitalize: 'off', minlength: 4, maxlength: 64, placeholder: 'Almeno 4 caratteri', required: true });
   const joinInput = h('input', { id: 'join-code', placeholder: 'Incolla il link del tavolo', autocomplete: 'off' });
   const createBtn = h('button', { class: 'btn primary block', type: 'submit' }, 'Apri un tavolo');
 
@@ -98,17 +103,21 @@ function homeScreen() {
       createBtn.disabled = true;
       try {
         const name = nameInput.value.trim();
-        const res = await api('POST', '/tables', { body: { name } });
+        const adminPassword = pwdInput.value.trim();
+        const res = await api('POST', '/tables', { body: { name, adminPassword } });
         localStorage.setItem('sushi:lastName', name);
         saveLocal(res.tableId, { participantId: res.participantId, hostToken: res.hostToken, name, draft: { round: 1, items: [] } });
+        saveAdmin(res.tableId, adminPassword);
         location.hash = `#/t/${res.tableId}`;
       } catch (err) { toast(err.message, 'err'); createBtn.disabled = false; }
     },
   },
     h('label', { for: 'host-name' }, 'Come ti chiami?'),
     nameInput,
+    h('label', { for: 'admin-pwd' }, 'Password admin'),
+    pwdInput,
     createBtn,
-    h('p', { class: 'hint' }, 'Diventi tu il “capotavola”: ricevi il link da condividere e sei l’unico che può avviare un nuovo giro.'),
+    h('p', { class: 'hint' }, 'Diventi tu il “capotavola”. La password admin serve per le azioni riservate: correggere o togliere piatti, togliere persone, avviare un nuovo ordine, chiudere il tavolo. Gli amici non ne hanno bisogno.'),
   );
 
   const joinForm = h('form', {
@@ -135,8 +144,8 @@ function homeScreen() {
     h('ol', { class: 'steps' },
       h('li', {}, h('b', {}, 'Apri il tavolo'), ' e condividi il link.'),
       h('li', {}, h('b', {}, 'Ognuno scrive'), ' codice piatto e quantità, poi invia.'),
-      h('li', {}, h('b', {}, 'Il foglietto si completa'), ' e vedi chi ha finito.'),
-      h('li', {}, h('b', {}, 'Aggiungi piatti'), ' per un nuovo giro, che parte vuoto.'),
+      h('li', {}, h('b', {}, 'Il foglietto si completa'), ' e vedi chi ha finito: è l’Ordine 1.'),
+      h('li', {}, h('b', {}, 'Nuovo ordine'), ' (Ordine 2, 3…) per aggiungere piatti: parte vuoto.'),
     ),
   );
   nameInput.focus();
@@ -169,7 +178,7 @@ function joinScreen(tableId, state, local) {
     h('header', { class: 'hero small' },
       h('div', { class: 'logo' }, '🍣'),
       h('h1', {}, `Tavolo di ${state.hostName}`),
-      h('p', {}, `${plural(state.counts.joined, 'persona', 'persone')} al tavolo · giro ${state.round.n}`),
+      h('p', {}, `${plural(state.counts.joined, 'persona', 'persone')} al tavolo · Ordine ${state.round.n}`),
     ),
     h('form', {
       class: 'card stack',
@@ -199,6 +208,7 @@ function tableScreen(tableId, initial) {
   let local = loadLocal(tableId);
   let tab = 'mine';
   let busy = false;
+  let adminPwd = loadAdmin(tableId);
 
   if (!local.draft || local.draft.round !== state.round.n) {
     local.draft = { round: state.round.n, items: [] };
@@ -263,11 +273,12 @@ function tableScreen(tableId, initial) {
   const submittedCard = h('section', { class: 'card done' });
   const sendBtn = h('button', { class: 'btn primary block big', type: 'button', onclick: send });
   const sendBar = h('div', { class: 'sendbar' }, sendBtn);
-  const panelMine = h('section', { class: 'panel', role: 'tabpanel' }, entryForm, draftList, submittedCard, sendBar);
+  const closedCard = h('section', { class: 'card stack center' }, h('div', { class: 'logo' }, '🙏'), h('h2', {}, 'Tavolo chiuso'), h('p', { class: 'muted' }, 'Non si possono più inviare ordini. Il foglietto resta consultabile.'));
+  const panelMine = h('section', { class: 'panel', role: 'tabpanel' }, closedCard, entryForm, draftList, submittedCard, sendBar);
 
   // --- pannello "foglietto tavolo" ---
   const sheet = h('section', { class: 'sheet' });
-  const hostBox = h('section', { class: 'card stack' });
+  const hostBox = h('section', { class: 'card stack admin' });
   const people = h('section', { class: 'card' });
   const history = h('section', { class: 'history' });
   const panelSheet = h('section', { class: 'panel', role: 'tabpanel' }, sheet, hostBox, people, history);
@@ -311,26 +322,64 @@ function tableScreen(tableId, initial) {
     finally { busy = false; }
   }
 
-  async function startRound() {
-    if (busy) return;
-    const missing = state.counts.joined - state.counts.submitted;
-    const msg = missing > 0
-      ? `${plural(missing, 'persona non ha', 'persone non hanno')} ancora inviato. Avviare comunque un nuovo giro? Il foglietto attuale andrà nello storico.`
-      : 'Avviare un nuovo giro? Il foglietto attuale andrà nello storico e si riparte da vuoto.';
-    if (!confirm(msg)) return;
+  // --- azioni admin: la password viaggia nel body e la verifica l'API ---
+  async function adminCall(op, body = {}) {
+    if (busy) return false;
     busy = true;
     try {
-      state = await api('POST', `/tables/${tableId}/rounds`, { local });
-      toast(`Giro ${state.round.n} iniziato 🍱`, 'ok');
+      state = await api('POST', `/tables/${tableId}/admin/${op}`, { body: { ...body, password: adminPwd }, local });
       refresh();
+      return true;
+    } catch (err) {
+      if (err.status === 403 || err.status === 429) { adminPwd = ''; saveAdmin(tableId, ''); refresh(); }
+      toast(err.message, 'err');
+      return false;
+    } finally { busy = false; }
+  }
+
+  async function unlock(pwd) {
+    adminPwd = pwd.trim();
+    if (!adminPwd) return;
+    if (await adminCall('verify')) { saveAdmin(tableId, adminPwd); toast('Modalità admin attiva 🔓', 'ok'); }
+  }
+
+  function lock() {
+    adminPwd = '';
+    saveAdmin(tableId, '');
+    refresh();
+  }
+
+  async function startRound() {
+    const missing = state.counts.joined - state.counts.submitted;
+    const next = state.round.n + 1;
+    const msg = missing > 0
+      ? `${plural(missing, 'persona non ha', 'persone non hanno')} ancora inviato. Chiudere comunque l’Ordine ${state.round.n} e iniziare l’Ordine ${next}?`
+      : `Chiudere l’Ordine ${state.round.n} e iniziare l’Ordine ${next}? Si riparte da un foglietto vuoto.`;
+    if (!confirm(msg)) return;
+    if (await adminCall('rounds')) {
+      toast(`Ordine ${state.round.n} iniziato 🍱`, 'ok');
       setTab('mine');
-    } catch (err) { toast(err.message, 'err'); }
-    finally { busy = false; }
+    }
+  }
+
+  async function closeTableAction() {
+    if (!confirm('Chiudere il tavolo? Nessuno potrà più inviare o modificare ordini.')) return;
+    if (await adminCall('close')) toast('Tavolo chiuso', 'ok');
+  }
+
+  async function adminSetLine(by, code, qty) {
+    if (qty === 0 && !confirm(`Togliere il piatto ${code} di ${by.name}?`)) return;
+    if (await adminCall('line', { round: state.round.n, participant: by.id, code, qty })) toast('Foglietto corretto', 'ok');
+  }
+
+  async function removePerson(p) {
+    if (!confirm(`Togliere ${p.name} dal tavolo? Il suo ordine in corso viene cancellato.`)) return;
+    if (await adminCall('remove-participant', { participant: p.id })) toast(`${p.name} è stato tolto dal tavolo`, 'ok');
   }
 
   async function copySheet() {
     const lines = state.round.items.map((i) => `${i.code} × ${i.qty}`);
-    const text = `Tavolo di ${state.hostName} — giro ${state.round.n}\n${lines.join('\n')}\nTotale piatti: ${state.round.totalDishes}`;
+    const text = `Tavolo di ${state.hostName} — Ordine ${state.round.n}\n${lines.join('\n')}\nTotale piatti: ${state.round.totalDishes}`;
     try { await navigator.clipboard.writeText(text); toast('Foglietto copiato', 'ok'); }
     catch { prompt('Copia il foglietto:', text); }
   }
@@ -344,10 +393,19 @@ function tableScreen(tableId, initial) {
     refresh();
   }
 
-  function itemsTable(items, { withNames = false } = {}) {
+  function itemsTable(items, { withNames = false, editable = false } = {}) {
     return h('ul', { class: 'items' }, items.map((i) => h('li', {},
       h('span', { class: 'code' }, i.code),
-      withNames && i.by ? h('span', { class: 'by' }, i.by.map((b) => `${b.name}${b.qty > 1 ? ` ×${b.qty}` : ''}`).join(', ')) : h('span', { class: 'by' }),
+      editable && i.by
+        ? h('div', { class: 'by admin-by' }, i.by.map((b) => h('div', { class: 'who' },
+            h('span', {}, b.name),
+            h('div', { class: 'stepper small' },
+              h('button', { type: 'button', class: 'step', 'aria-label': `Togli un ${i.code} a ${b.name}`, onclick: () => adminSetLine(b, i.code, b.qty - 1) }, b.qty === 1 ? '🗑' : '−'),
+              h('span', { class: 'qty-val' }, String(b.qty)),
+              h('button', { type: 'button', class: 'step', 'aria-label': `Aggiungi un ${i.code} a ${b.name}`, onclick: () => adminSetLine(b, i.code, b.qty + 1) }, '+'),
+            ),
+          )))
+        : withNames && i.by ? h('span', { class: 'by' }, i.by.map((b) => `${b.name}${b.qty > 1 ? ` ×${b.qty}` : ''}`).join(', ')) : h('span', { class: 'by' }),
       h('span', { class: 'qty' }, `× ${i.qty}`),
     )));
   }
@@ -358,13 +416,16 @@ function tableScreen(tableId, initial) {
       const hadDraft = draft().length > 0;
       local.draft = { round: state.round.n, items: [] };
       persist();
-      if (hadDraft || state.round.n > 1) toast(`È iniziato il giro ${state.round.n}: foglietto nuovo e vuoto.`);
+      if (hadDraft || state.round.n > 1) toast(`È iniziato l’Ordine ${state.round.n}: foglietto nuovo e vuoto.`);
     }
     const me = state.me;
     const submitted = !!me.submission;
     const c = state.counts;
+    const closed = state.closed;
+    const admin = !!adminPwd;
+    const complete = c.joined > 0 && c.submitted === c.joined;
 
-    roundPill.textContent = `Giro ${state.round.n}`;
+    roundPill.textContent = closed ? `Ordine ${state.round.n} · chiuso` : `Ordine ${state.round.n}`;
     patch(status, c, () => [
       h('span', { class: 'chip' }, h('i', { class: 'dot live' }), `${c.present} ${c.present === 1 ? 'presente' : 'presenti'}`),
       h('span', { class: `chip ${c.submitted === c.joined ? 'all' : ''}` }, `✅ ${c.submitted}/${c.joined} ${c.submitted === 1 ? 'ha' : 'hanno'} inviato`),
@@ -372,9 +433,10 @@ function tableScreen(tableId, initial) {
     tabSheetCount.textContent = state.round.totalDishes ? String(state.round.totalDishes) : '';
 
     // il mio ordine
-    entryForm.hidden = submitted;
-    draftList.hidden = submitted;
-    sendBar.hidden = submitted;
+    closedCard.hidden = !closed;
+    entryForm.hidden = submitted || closed;
+    draftList.hidden = submitted || closed;
+    sendBar.hidden = submitted || closed;
     submittedCard.hidden = !submitted;
     const n = draft().reduce((s, l) => s + l.qty, 0);
     sendBtn.textContent = n ? `Invia ${plural(n, 'piatto', 'piatti')}` : 'Aggiungi almeno un piatto';
@@ -393,49 +455,64 @@ function tableScreen(tableId, initial) {
           ))),
         ]
       : h('p', { class: 'empty' }, 'Il tuo foglietto è vuoto. Scrivi il codice del piatto e quanti ne vuoi.'));
-    patch(submittedCard, ['s', me.submission, state.round.n], () => submitted && [
-      h('div', { class: 'done-head' }, h('div', { class: 'big-check' }, '✓'), h('div', {}, h('h2', {}, 'Ordine inviato'), h('p', { class: 'muted' }, `Giro ${state.round.n} · alle ${timeOf(me.submission.submittedAt)}`))),
+    patch(submittedCard, ['s', me.submission, state.round.n, closed], () => submitted && [
+      h('div', { class: 'done-head' }, h('div', { class: 'big-check' }, '✓'), h('div', {}, h('h2', {}, 'Ordine inviato'), h('p', { class: 'muted' }, `Ordine ${state.round.n} · alle ${timeOf(me.submission.submittedAt)}`))),
       itemsTable(me.submission.items),
       h('div', { class: 'row' },
-        h('button', { class: 'btn', type: 'button', onclick: editSubmission }, 'Modifica'),
+        !closed && h('button', { class: 'btn', type: 'button', onclick: editSubmission }, 'Modifica'),
         h('button', { class: 'btn primary', type: 'button', onclick: () => setTab('sheet') }, 'Vedi foglietto'),
       ),
     ]);
 
-    // foglietto tavolo
-    patch(sheet, ['sh', state.round], () => [
+    // foglietto tavolo = ordine corrente, numerato
+    patch(sheet, ['sh', state.round, admin, closed, complete], () => [
       h('div', { class: 'sheet-head' },
-        h('div', {}, h('h2', {}, 'Foglietto del tavolo'), h('p', { class: 'muted' }, `Giro ${state.round.n} · solo ordini inviati`)),
+        h('div', {}, h('h2', {}, `Ordine ${state.round.n}`), h('p', { class: 'muted' }, admin && !closed ? 'Modalità admin: correggi le quantità con − / +' : 'Foglietto del tavolo · solo ordini inviati')),
         h('div', { class: 'total' }, h('b', {}, String(state.round.totalDishes)), h('span', {}, 'piatti')),
       ),
+      complete && state.round.items.length ? h('p', { class: 'complete' }, `✅ Ordine ${state.round.n} completo: hanno inviato tutti`) : null,
       state.round.items.length
         ? h('div', { class: 'sheet-grid' },
             h('div', { class: 'sheet-cols' }, h('span', {}, 'Codice'), h('span', {}, 'Chi'), h('span', {}, 'Q.tà')),
-            itemsTable(state.round.items, { withNames: true }))
-        : h('p', { class: 'empty' }, 'Ancora nessun ordine inviato in questo giro.'),
+            itemsTable(state.round.items, { withNames: true, editable: admin && !closed }),
+            h('button', { class: 'btn block copy', type: 'button', onclick: copySheet }, `Copia Ordine ${state.round.n}`))
+        : h('p', { class: 'empty' }, `Ancora nessun piatto inviato nell’Ordine ${state.round.n}.`),
     ]);
-    patch(hostBox, ['h', state.isHost, state.round.items.length, c], () => state.isHost
+    patch(hostBox, admin ? ['a', true, closed, state.round.n, c] : ['a', false], () => admin
       ? [
-          h('div', { class: 'card-head' }, h('h2', {}, 'Sei il capotavola'), h('span', { class: 'badge' }, '👑')),
-          h('p', { class: 'muted' }, c.submitted === c.joined ? 'Hanno inviato tutti: puoi ricopiare il foglietto.' : `Mancano ${c.joined - c.submitted} su ${c.joined}.`),
+          h('div', { class: 'card-head' }, h('h2', {}, 'Area admin'), h('span', { class: 'badge' }, '🔓')),
+          closed
+            ? h('p', { class: 'muted' }, 'Il tavolo è chiuso.')
+            : h('p', { class: 'muted' }, complete ? `Hanno inviato tutti: l’Ordine ${state.round.n} è pronto da ricopiare.` : `Mancano ${c.joined - c.submitted} su ${c.joined}.`),
+          !closed && h('button', { class: 'btn primary block', type: 'button', onclick: startRound }, `Nuovo ordine (Ordine ${state.round.n + 1})`),
           h('div', { class: 'row' },
-            h('button', { class: 'btn', type: 'button', disabled: !state.round.items.length, onclick: copySheet }, 'Copia foglietto'),
-            h('button', { class: 'btn primary', type: 'button', onclick: startRound }, 'Aggiungi piatti (nuovo giro)'),
+            !closed && h('button', { class: 'btn', type: 'button', onclick: closeTableAction }, 'Chiudi tavolo'),
+            h('button', { class: 'btn', type: 'button', onclick: lock }, 'Esci da admin'),
           ),
         ]
-      : h('p', { class: 'muted' }, `Solo ${state.hostName} (👑) può avviare un nuovo giro “Aggiungi piatti”.`));
-    patch(people, ['p', state.participants, me.id], () => [
+      : (() => {
+          const pwd = h('input', { id: 'admin-unlock', type: 'password', autocomplete: 'current-password', autocapitalize: 'off', maxlength: 64, placeholder: 'Password admin', required: true });
+          return [
+            h('div', { class: 'card-head' }, h('h2', {}, 'Area admin'), h('span', { class: 'badge' }, '🔒')),
+            h('p', { class: 'muted' }, 'Correggere o togliere piatti, togliere persone, iniziare un nuovo ordine o chiudere il tavolo richiede la password admin scelta da chi ha aperto il tavolo.'),
+            h('form', { class: 'row', onsubmit: (e) => { e.preventDefault(); unlock(pwd.value); } },
+              pwd, h('button', { class: 'btn', type: 'submit' }, 'Sblocca')),
+          ];
+        })());
+    patch(people, ['p', state.participants, me.id, admin && !closed], () => [
       h('div', { class: 'card-head' }, h('h2', {}, 'Al tavolo'), h('span', { class: 'muted' }, plural(c.joined, 'persona', 'persone'))),
       h('ul', { class: 'people' }, state.participants.map((p) => h('li', {},
         h('i', { class: `dot ${p.present ? 'live' : ''}`, title: p.present ? 'Connesso' : 'Non connesso' }),
         h('span', { class: 'pname' }, p.name, p.isHost ? ' 👑' : '', p.id === me.id ? h('span', { class: 'muted' }, ' (tu)') : ''),
-        h('span', { class: `state ${p.submitted ? 'ok' : ''}` }, p.submitted ? 'Inviato' : p.present ? 'Sta scegliendo…' : 'Non connesso'),
+        admin && !closed && !p.isHost
+          ? h('button', { class: 'btn small', type: 'button', 'aria-label': `Togli ${p.name}`, onclick: () => removePerson(p) }, 'Togli')
+          : h('span', { class: `state ${p.submitted ? 'ok' : ''}` }, p.submitted ? 'Inviato' : p.present ? 'Sta scegliendo…' : 'Non connesso'),
       ))),
     ]);
     patch(history, ['hi', state.history.map((r) => r.n)], () => state.history.length && [
-      h('h2', { class: 'section-title' }, 'Giri precedenti'),
+      h('h2', { class: 'section-title' }, 'Ordini precedenti'),
       state.history.map((r) => h('details', { class: 'card' },
-        h('summary', {}, h('b', {}, `Giro ${r.n}`), h('span', { class: 'muted' }, ` · ${plural(r.totalDishes, 'piatto', 'piatti')} · ${timeOf(r.openedAt)}–${timeOf(r.closedAt)}`)),
+        h('summary', {}, h('b', {}, `Ordine ${r.n}`), h('span', { class: 'muted' }, ` · ${plural(r.totalDishes, 'piatto', 'piatti')} · ${timeOf(r.openedAt)}–${timeOf(r.closedAt)}`)),
         r.items.length ? itemsTable(r.items, { withNames: true }) : h('p', { class: 'empty' }, 'Nessun ordine inviato.'),
       )),
     ]);

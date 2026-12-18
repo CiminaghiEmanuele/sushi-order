@@ -179,3 +179,11 @@ details[open] summary { margin-bottom: 8px; }
   #app { padding-top: 28px; }
   .topbar { margin-top: -28px; padding-top: 20px; }
 }
+
+/* area admin e ordini numerati */
+.complete { background: var(--ok-soft); color: var(--ok); font-weight: 700; border-radius: 12px; padding: 8px 12px; margin-bottom: 10px; text-align: center; }
+.btn.copy { margin-top: 12px; }
+.admin-by { display: grid; gap: 6px; color: var(--ink); }
+.admin-by .who { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.admin-by .who > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.admin .row input { flex: 1 1 55%; }

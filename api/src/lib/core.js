@@ -1,8 +1,12 @@
 // Logica di dominio condivisa fra Azure Functions e server di anteprima locale.
 // Non dipende dal trasporto HTTP né dal tipo di storage.
-import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
+import { randomBytes, createHash, timingSafeEqual, scryptSync } from 'node:crypto';
 
 export const LIMITS = {
+  passwordMin: 4,
+  passwordMax: 64,
+  adminMaxFails: 8,
+  adminLockMs: 5 * 60 * 1000,
   nameMax: 24,
   linesMax: 60,
   qtyMax: 50,
@@ -31,6 +35,46 @@ function safeEqual(a, b) {
   const ab = Buffer.from(a);
   const bb = Buffer.from(b);
   return ab.length === bb.length && timingSafeEqual(ab, bb);
+}
+
+// --- password admin: salvata solo come hash scrypt con sale casuale ---
+
+function cleanPassword(raw) {
+  const pwd = typeof raw === 'string' ? raw.trim() : '';
+  if (pwd.length < LIMITS.passwordMin || pwd.length > LIMITS.passwordMax) {
+    throw new HttpError(400, `La password admin deve avere da ${LIMITS.passwordMin} a ${LIMITS.passwordMax} caratteri.`);
+  }
+  return pwd;
+}
+
+const scrypt = (pwd, salt) => scryptSync(pwd, salt, 32);
+
+function hashPassword(raw) {
+  const salt = token(16);
+  return { salt, hash: scrypt(cleanPassword(raw), salt).toString('base64url'), fails: 0, lockUntil: 0 };
+}
+
+// Ritorna null se la password è giusta, altrimenti l'errore da restituire.
+// Registra i tentativi sbagliati nel documento (che va comunque salvato) e blocca dopo troppi errori.
+function checkAdmin(doc, raw, now) {
+  const a = doc.admin;
+  if (!a) return new HttpError(403, 'Questo tavolo non ha una password admin: aprine uno nuovo.');
+  if (a.lockUntil > now) {
+    return new HttpError(429, `Troppi tentativi sbagliati: riprova fra ${Math.ceil((a.lockUntil - now) / 60_000)} min.`);
+  }
+  const pwd = typeof raw === 'string' ? raw.trim() : '';
+  const expected = Buffer.from(a.hash, 'base64url');
+  const ok = pwd.length > 0 && pwd.length <= LIMITS.passwordMax && timingSafeEqual(scrypt(pwd, a.salt), expected);
+  if (ok) {
+    a.fails = 0;
+    return null;
+  }
+  a.fails = (a.fails ?? 0) + 1;
+  if (a.fails >= LIMITS.adminMaxFails) {
+    a.fails = 0;
+    a.lockUntil = now + LIMITS.adminLockMs;
+  }
+  return new HttpError(403, 'Password admin sbagliata.');
 }
 
 export function cleanName(raw) {
@@ -71,7 +115,7 @@ function aggregate(round, participants) {
     for (const { code, qty } of sub.items) {
       const entry = byCode.get(code) ?? { code, qty: 0, by: [] };
       entry.qty += qty;
-      entry.by.push({ name, qty });
+      entry.by.push({ id: pubIdOf(pid), name, qty });
       byCode.set(code, entry);
     }
   }
@@ -83,7 +127,7 @@ export function isExpired(doc, now) {
   return now - doc.createdAt > LIMITS.tableTtlMs;
 }
 
-export function newTable(hostName, now) {
+export function newTable(hostName, adminPassword, now) {
   const tableId = token(16);
   const hostToken = token(24);
   const participantId = token(16);
@@ -92,6 +136,8 @@ export function newTable(hostName, now) {
     hostToken,
     hostParticipantId: participantId,
     createdAt: now,
+    closedAt: null,
+    admin: hashPassword(adminPassword),
     participants: { [participantId]: { name: cleanName(hostName), joinedAt: now, lastSeen: now } },
     rounds: [{ n: 1, openedAt: now, closedAt: null, submissions: {} }],
   };
@@ -106,23 +152,43 @@ function currentRound(doc) {
   return doc.rounds[doc.rounds.length - 1];
 }
 
+function assertOpen(doc) {
+  if (doc.closedAt) throw new HttpError(409, 'Il tavolo è chiuso.');
+}
+
+const isActive = (doc, participantId) =>
+  !!participantId && Object.hasOwn(doc.participants, participantId) && !doc.participants[participantId].removed;
+
+const activeEntries = (doc) => Object.entries(doc.participants).filter(([, p]) => !p.removed);
+
 function requireParticipant(doc, participantId) {
-  if (!participantId || !Object.hasOwn(doc.participants, participantId)) {
-    throw new HttpError(403, 'Entra nel tavolo prima di inviare.');
-  }
+  if (!isActive(doc, participantId)) throw new HttpError(403, 'Entra nel tavolo prima di inviare.');
   return doc.participants[participantId];
+}
+
+function participantByPubId(doc, pubId) {
+  const pid = Object.keys(doc.participants).find((id) => pubIdOf(id) === pubId);
+  if (!pid || doc.participants[pid].removed) throw new HttpError(404, 'Partecipante non trovato.');
+  return pid;
+}
+
+function assertRound(doc, round) {
+  const cur = currentRound(doc);
+  if (Number(round) !== cur.n) throw new HttpError(409, "L'ordine è cambiato: ricarica il foglietto.");
+  return cur;
 }
 
 // --- mutazioni (lavorano sul documento in place; ritornano true se è cambiato) ---
 
 export function join(doc, { participantId, name }, now) {
-  if (participantId && Object.hasOwn(doc.participants, participantId)) {
+  if (isActive(doc, participantId)) {
     const p = doc.participants[participantId];
     p.name = cleanName(name ?? p.name);
     p.lastSeen = now;
     return participantId;
   }
-  if (Object.keys(doc.participants).length >= LIMITS.participantsMax) {
+  assertOpen(doc);
+  if (activeEntries(doc).length >= LIMITS.participantsMax) {
     throw new HttpError(409, 'Il tavolo è pieno.');
   }
   const id = token(16);
@@ -131,52 +197,94 @@ export function join(doc, { participantId, name }, now) {
 }
 
 export function touch(doc, participantId, now) {
-  const p = participantId && Object.hasOwn(doc.participants, participantId) ? doc.participants[participantId] : null;
+  const p = isActive(doc, participantId) ? doc.participants[participantId] : null;
   if (!p || now - p.lastSeen < LIMITS.heartbeatWriteMs) return false;
   p.lastSeen = now;
   return true;
 }
 
 export function submit(doc, participantId, { round, items }, now) {
+  assertOpen(doc);
   const p = requireParticipant(doc, participantId);
-  const cur = currentRound(doc);
-  if (Number(round) !== cur.n) throw new HttpError(409, 'Il giro è cambiato: ricarica il foglietto.');
+  const cur = assertRound(doc, round);
   cur.submissions[participantId] = { items: normalizeItems(items), submittedAt: now };
   p.lastSeen = now;
 }
 
 export function withdraw(doc, participantId, { round }, now) {
+  assertOpen(doc);
   const p = requireParticipant(doc, participantId);
-  const cur = currentRound(doc);
-  if (Number(round) !== cur.n) throw new HttpError(409, 'Il giro è cambiato: ricarica il foglietto.');
+  const cur = assertRound(doc, round);
   delete cur.submissions[participantId];
   p.lastSeen = now;
 }
 
-export function newRound(doc, hostToken, now) {
-  if (!safeEqual(hostToken, doc.hostToken)) throw new HttpError(403, 'Solo chi ha aperto il tavolo può avviare un nuovo giro.');
-  if (doc.rounds.length >= LIMITS.roundsMax) throw new HttpError(409, 'Numero massimo di giri raggiunto.');
+// --- azioni admin (richiedono la password, verificata in handle) ---
+
+export function newRound(doc, now) {
+  assertOpen(doc);
+  if (doc.rounds.length >= LIMITS.roundsMax) throw new HttpError(409, 'Numero massimo di ordini raggiunto.');
   const cur = currentRound(doc);
   cur.closedAt = now;
   doc.rounds.push({ n: cur.n + 1, openedAt: now, closedAt: null, submissions: {} });
 }
 
-// --- vista pubblica (mai esporre token/participantId altrui) ---
+// Cambia la quantità di un piatto inviato da un partecipante nell'ordine corrente (0 = rimuovi).
+export function setLine(doc, { round, participant, code, qty }) {
+  assertOpen(doc);
+  const cur = assertRound(doc, round);
+  const pid = participantByPubId(doc, String(participant ?? ''));
+  const sub = cur.submissions[pid];
+  const c = String(code ?? '').trim().toUpperCase();
+  const line = sub?.items.find((i) => i.code === c);
+  if (!line) throw new HttpError(404, 'Piatto non trovato nel foglietto.');
+  const n = Number(qty);
+  if (!Number.isInteger(n) || n < 0 || n > LIMITS.qtyMax) throw new HttpError(400, 'Quantità non valida.');
+  if (n > 0) line.qty = n;
+  else sub.items = sub.items.filter((i) => i !== line);
+  if (!sub.items.length) delete cur.submissions[pid];
+}
+
+export function removeParticipant(doc, { participant }, now) {
+  assertOpen(doc);
+  const pid = participantByPubId(doc, String(participant ?? ''));
+  if (pid === doc.hostParticipantId) throw new HttpError(409, 'Il capotavola non può essere rimosso.');
+  doc.participants[pid].removed = now;
+  delete currentRound(doc).submissions[pid];
+}
+
+export function closeTable(doc, now) {
+  assertOpen(doc);
+  currentRound(doc).closedAt = now;
+  doc.closedAt = now;
+}
+
+const ADMIN_OPS = {
+  verify: () => {},
+  rounds: (d, body, now) => newRound(d, now),
+  line: (d, body) => setLine(d, body),
+  'remove-participant': (d, body, now) => removeParticipant(d, body, now),
+  close: (d, body, now) => closeTable(d, now),
+};
+
+// --- vista pubblica (mai esporre token, hash o participantId altrui) ---
 
 export function view(doc, { participantId, hostToken }, now) {
   const isHost = safeEqual(hostToken, doc.hostToken);
   const cur = currentRound(doc);
-  const participants = Object.entries(doc.participants).map(([pid, p]) => ({
+  const participants = activeEntries(doc).map(([pid, p]) => ({
     id: pubIdOf(pid),
     name: p.name,
     present: now - p.lastSeen < LIMITS.presenceMs,
     submitted: Object.hasOwn(cur.submissions, pid),
     isHost: pid === doc.hostParticipantId,
   }));
-  const meP = participantId && Object.hasOwn(doc.participants, participantId) ? doc.participants[participantId] : null;
+  const meP = isActive(doc, participantId) ? doc.participants[participantId] : null;
   return {
     tableId: doc.tableId,
     createdAt: doc.createdAt,
+    closed: !!doc.closedAt,
+    adminEnabled: !!doc.admin,
     hostName: doc.participants[doc.hostParticipantId]?.name ?? '',
     isHost,
     me: meP
@@ -217,7 +325,7 @@ export async function handle(store, req, now = Date.now()) {
     const body = req.body ?? {};
 
     if (parts.length === 1 && req.method === 'POST') {
-      const created = newTable(body.name, now);
+      const created = newTable(body.name, body.adminPassword, now);
       await store.create(created.doc);
       return {
         status: 201,
@@ -262,9 +370,18 @@ export async function handle(store, req, now = Date.now()) {
       return { status: 200, body: view(doc, { participantId, hostToken }, now) };
     }
 
-    if (action === 'rounds' && req.method === 'POST') {
-      const doc = await mutate((d) => { newRound(d, hostToken, now); return d; });
-      return { status: 201, body: view(doc, { participantId, hostToken }, now) };
+    if (parts[2] === 'admin' && parts.length === 4 && req.method === 'POST') {
+      const op = parts[3];
+      if (!Object.hasOwn(ADMIN_OPS, op)) throw new HttpError(404, 'Risorsa non trovata.');
+      let denied = null;
+      // il documento viene salvato anche se la password è sbagliata, per contare i tentativi
+      const doc = await mutate((d) => {
+        denied = checkAdmin(d, body.password, now);
+        if (!denied) ADMIN_OPS[op](d, body, now);
+        return d;
+      });
+      if (denied) throw denied;
+      return { status: 200, body: view(doc, { participantId, hostToken }, now) };
     }
 
     throw new HttpError(404, 'Risorsa non trovata.');
