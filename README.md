@@ -50,4 +50,18 @@ in più browser/finestre anonime: ognuno ha un proprio localStorage e quindi un�
   perché i dati si perdono e non sono condivisi fra istanze.
 - In locale con Azure Functions Core Tools si può usare Azurite: `TABLES_CONNECTION_STRING=UseDevelopmentStorage=true`.
 
-Questo repository non contiene IaC né pipeline di deploy.
+### Deploy (Bicep + SWA CLI)
+
+`infra/main.bicep` crea una Static Web App **Free** (API gestite, Node 20) e uno Storage Account
+`Standard_LRS` con la tabella `sushitables`, e imposta `TABLES_CONNECTION_STRING`/`TABLES_TABLE_NAME`
+nelle app settings della SWA.
+
+```powershell
+az group create -n rg-sushi-order -l westeurope
+az deployment group create -g rg-sushi-order -f infra/main.bicep
+cd api; npm install --omit=dev; cd ..
+$env:SWA_CLI_DEPLOYMENT_TOKEN = az staticwebapp secrets list -n swa-sushi-order -g rg-sushi-order --query properties.apiKey -o tsv
+npx @azure/static-web-apps-cli deploy ./src --api-location ./api --api-language node --api-version 20 --env production
+```
+
+Non c'è una pipeline CI/CD: il deploy si lancia a mano.
